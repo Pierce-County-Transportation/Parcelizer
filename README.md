@@ -44,10 +44,32 @@ Make sure to update the **output_dir** field to a convenient location on your ma
 
 As mentioned above, set **updated_existing_h5** to True for the example, which will use the supplied synthetic population file (hh_and_persons.h5), located in the input_land_use_path, as the basis for editing population for a study area. In general, this variable should be True for any study area analysis and False only when running for the full region.
 
-Users can turn off some portions of the to only allocate jobs, households, persons (or any combination of those) with the following settings. These should be kept as True for the example:
+If adjustments need to be made to the allocation, but the population does not need to be re-synthesized the setting "allocation_only" can be set to true so that the tool will only make the adjustments to the allocation. This may help save time when making small adjustments:
+- allocation_only
+
+A feature for manual overrides is now included in the tool. If certain parcels need a specific number of households or employment it can be set in the override csv file with columns: "parcelid", "hh_p", "emptot_p". The file name should be specified in the following setting:
+- allocation_override
+
+Note that if a manual override in a parcel is set that exceeds the totals for the corresponding TAZ the tool will exit with a warning to check the inputs.
+
+An extra weighting feature has also been added to give priority to certain parcels in the allocation. This may be used to prioritize allocating households near transit hubs. The csv file should include the columns "parcelid", "weight". The weights can be any positive number. If no weight is given, the weight will be based on the total households in the base land use used for the tool. If a weight of .5 is given, the total households/employment will be multiplied by 1.5 to increase the weight by 50%. If this manual weighting is desired, pass in the filename in the following setting, otherwise, leave it blank: 
+- parcel_weights
+
+A feature to adhere to capacity constraints is also included. The user must include an extra column in the parcel file to indicate the number of household units, "hh_u", which will be used as the parcel capacity. The allocation will happen the same way, but the allocation will not exceed any parcel capacities. If a TAZ is allocated more households than it's existing capacity, the tool will exit and prompt the user to check the inputs. To use this feature, the following setting should be set to True:
+- use_capacities
+
+If there are parcels that need to be manually shifted to another TAZ in the case of TAZs with no parcels, or for instances where pseudo parcels were created, a dictionary of parcelid:TAZ can be passed in to manually make those adjustments to the parcel file before the tool proceeds with the allocation. This dictionary is stored in the config file as:
+- manual_xwalk
+
+Users can turn off some portions of the tool to only allocate jobs, households, persons (or any combination of those) with the following settings. These should be kept as True for the example:
 - update_jobs
 - update_hh
 - update_persons
+
+If no population controls are set, the tool will used the average household size setting to estimate the new total populatio based on the number of households:
+- average_hh_size
+
+
 
 Finally, column names can be changed if required for other data sets, but these should generally remain unchanged. 
 
