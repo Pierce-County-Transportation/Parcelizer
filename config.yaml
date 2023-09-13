@@ -31,7 +31,7 @@ average_hh_size: 2.72
 allocation_only: False
 allocation_override: 
 parcel_weights: 
-use_capacities: True
+use_capacities: False
 
 taz_id: 'taz_id'
 block_group_id: 'geoid10'
