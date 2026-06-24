@@ -25,6 +25,8 @@ import yaml
 from pathlib import Path
 import shutil
 
+
+
 def h5_to_data_frame(h5file, integer_cols, table_name):
     """Load h5 tables as Pandas DataFrame object"""
     
@@ -42,7 +44,7 @@ def h5_to_data_frame(h5file, integer_cols, table_name):
     return(pd.DataFrame(col_dict))
 
 def update_df(target_df, target_index, update_df, update_index, col_name):
-    target_df[col_name] = 0
+    target_df.loc[:, col_name] = 0
     target_df.set_index(target_index, inplace = True)
     update_df.set_index(update_index, inplace = True)
     print(col_name)
@@ -62,6 +64,35 @@ def recode(df, col, new_col, bins, labels, group_by_col):
     df.insert(len(bins), new_col, category)
 
     return pd.crosstab(df[group_by_col], df[new_col]).rename_axis(None, axis=1)
+
+
+def normalize_crs(gdf, epsg_code):
+    """Project to a target CRS and normalize metadata representation."""
+    target_crs = "EPSG:{}".format(epsg_code)
+    crs_obj = gdf.crs
+    crs_text = str(crs_obj).strip().lower() if crs_obj is not None else ""
+
+    # Some older stacks surface CRS as empty dict/string; treat these as missing.
+    if crs_obj is None or crs_text in ["", "none", "{}"]:
+        try:
+            return gdf.set_crs(target_crs)
+        except Exception:
+            gdf.crs = target_crs
+            return gdf
+
+    # Skip reprojection when this already appears to be the target CRS.
+    if str(epsg_code) not in crs_text:
+        try:
+            gdf = gdf.to_crs(epsg=epsg_code)
+        except Exception as err:
+            print("WARNING: failed to reproject CRS '{}': {}".format(crs_obj, err))
+            print("Assuming coordinates are already in {} and overriding CRS metadata.".format(target_crs))
+
+    try:
+        gdf = gdf.set_crs(target_crs, allow_override=True)
+    except Exception:
+        gdf.crs = target_crs
+    return gdf
 
 
 config = yaml.safe_load(open("config.yaml"))
@@ -100,24 +131,96 @@ else:
     puma_gdf = gpd.read_file(gis_path/config['puma_layer']/'.shp')
     puma_gdf.rename(columns={config['puma_id'] : 'PUMA'}, inplace = True)
 
-taz_study_area = taz_study_area.to_crs({'init':"EPSG:2285"})
+# Normalize CRS metadata so equivalent EPSG definitions do not trigger join warnings.
+taz_study_area = normalize_crs(taz_study_area, 2285)
+puma_gdf = normalize_crs(puma_gdf, 2285)
+
 # Load parcel data from Soundcast input as geoDataframe
 parcels_gdf = pd.read_csv(land_use_path/config['parcel_file'], sep = ' ')
 parcels_gdf.columns= parcels_gdf.columns.str.lower()
 geometry = [Point(xy) for xy in zip(parcels_gdf['xcoord_p'], parcels_gdf['ycoord_p'])]
 parcels_gdf = parcels_gdf.drop(['ycoord_p', 'xcoord_p'], axis=1)
 parcels_gdf = gpd.GeoDataFrame(parcels_gdf, crs="EPSG:2285", geometry=geometry)
+parcels_gdf = normalize_crs(parcels_gdf, 2285)
 
 # Load synthetic household and person tables from a Soundcast run
 hdf_file = h5py.File(land_use_path/config['synthetic_pop_file'], "r")
 persons = h5_to_data_frame(hdf_file, ['id'], 'Person')
 hh = h5_to_data_frame(hdf_file, ['id'], 'Household')
 
-# Select parcels that are within the study area
+# Select parcels in the study area and assign TAZ by nearest polygon.
+# This avoids dropping parcels that are slightly outside polygon boundaries
+# due to geometry precision or shoreline edge effects.
 parcels_cols = list(parcels_gdf.columns)
 #parcels_cols.extend([config['taz_id'], config['block_group_id'], config['puma_id']])
 parcels_cols.extend(['taz_id', 'PUMA'])
-parcels_gdf = gpd.sjoin(parcels_gdf, taz_study_area, how='inner')
+taz_lookup = taz_study_area[['taz_id', 'geometry']].copy()
+nearest_join_used = False
+
+if hasattr(gpd, 'sjoin_nearest'):
+    parcels_gdf = gpd.sjoin_nearest(
+        parcels_gdf,
+        taz_lookup,
+        how='left',
+        distance_col='taz_dist_ft'
+    )
+    nearest_join_used = True
+elif hasattr(gpd.GeoDataFrame, 'sjoin_nearest'):
+    parcels_gdf = parcels_gdf.sjoin_nearest(
+        taz_lookup,
+        how='left',
+        distance_col='taz_dist_ft'
+    )
+    nearest_join_used = True
+else:
+    try:
+        from geopandas.tools import sjoin_nearest as tools_sjoin_nearest
+        parcels_gdf = tools_sjoin_nearest(
+            parcels_gdf,
+            taz_lookup,
+            how='left',
+            distance_col='taz_dist_ft'
+        )
+        nearest_join_used = True
+    except Exception:
+        print("WARNING: nearest spatial join API is unavailable; using manual nearest assignment fallback.")
+        # First, assign parcels that already intersect a TAZ polygon.
+        parcels_gdf = gpd.sjoin(parcels_gdf, taz_lookup, how='left')
+        # On boundaries, a point can intersect multiple polygons; keep first match per parcel row.
+        if parcels_gdf.index.duplicated().any():
+            dup_count = int(parcels_gdf.index.duplicated().sum())
+            print("WARNING: {} parcel rows intersect multiple TAZ polygons; keeping first match.".format(dup_count))
+            parcels_gdf = parcels_gdf[~parcels_gdf.index.duplicated(keep='first')]
+
+        unmatched = parcels_gdf['taz_id'].isna()
+        unmatched_count = int(unmatched.sum())
+        parcels_gdf['taz_dist_ft'] = 0.0
+
+        # For unmatched points (typically slight boundary misses), assign nearest TAZ manually.
+        if unmatched_count > 0:
+            print("Manual nearest assignment for {} unmatched parcels...".format(unmatched_count))
+            taz_geom = taz_lookup[['taz_id', 'geometry']].reset_index(drop=True)
+            for idx in parcels_gdf[unmatched].index:
+                point_geom = parcels_gdf.at[idx, 'geometry']
+                distances = taz_geom.geometry.distance(point_geom)
+                nearest_idx = distances.idxmin()
+                parcels_gdf.at[idx, 'taz_id'] = taz_geom.at[nearest_idx, 'taz_id']
+                parcels_gdf.at[idx, 'taz_dist_ft'] = float(distances.loc[nearest_idx])
+
+        nearest_join_used = True
+
+if nearest_join_used:
+    if parcels_gdf['taz_id'].isna().any():
+        missing_count = int(parcels_gdf['taz_id'].isna().sum())
+        print("WARNING: {} parcels could not be assigned to a nearest TAZ and will be dropped.".format(missing_count))
+    max_dist = parcels_gdf['taz_dist_ft'].fillna(0).max()
+    print("Assigned TAZ to {} parcels using nearest join (max distance: {:.2f} feet).".format(len(parcels_gdf), max_dist))
+    parcels_gdf = parcels_gdf[~parcels_gdf['taz_id'].isna()].copy()
+
+if 'index_right' in parcels_gdf.columns:
+    parcels_gdf = parcels_gdf.drop(columns=['index_right'])
+if 'taz_dist_ft' in parcels_gdf.columns:
+    parcels_gdf = parcels_gdf.drop(columns=['taz_dist_ft'])
 parcels_gdf = parcels_gdf[[col for col in parcels_cols if col in parcels_gdf.columns]]
 # print(parcels_gdf.columns)
 # Identify PUMA for a TAZ based on centroid location
@@ -136,10 +239,9 @@ taz_puma_gdf.to_csv(popsim_run_dir_path/'data'/'geo_cross_walk.csv', index=False
 
 # Build PopulationSim control file from future land use
 # Distribution of household and person characteristics will be applied to any change in totals
-study_area_hhs = hh[hh['hhparcel'].isin(parcels_gdf[config['parcel_id']])]
-# study_area_hhs = update_df(study_area_hhs, 'hhparcel', parcels_gdf, config['parcel_id'], 'taz_id')
-study_area_hhs['taz_id'] = study_area_hhs['hhtaz']
-study_area_persons = persons[persons['hhno'].isin(study_area_hhs['hhno'])]
+study_area_hhs = hh[hh['hhparcel'].isin(parcels_gdf[config['parcel_id']])].copy()
+study_area_hhs.loc[:, 'taz_id'] = study_area_hhs['hhtaz']
+study_area_persons = persons[persons['hhno'].isin(study_area_hhs['hhno'])].copy()
 study_area_persons = update_df(study_area_persons, 'hhno', study_area_hhs, 'hhno', 'taz_id')
 
 # Get household worker distribution from person table
@@ -176,8 +278,8 @@ col_list.append(recode(study_area_persons, 'pagey', 'age', [-1, 19, 35, 60, 999]
 col_list.append(recode(study_area_persons, 'pwtyp', 'worker', [0, 999], ['is_worker'], 'taz_id'))
 
 # Race
-col_list.append(recode(study_area_persons, 'prace', 'num_hh', [0, 1, 2, 3, 4, 5, 6, 200], 
-                       ['white_non_hispanic', 'black_non_hispanic', 'asian_non_hispanic', 'other_non_hispanic', 'two_or_more_races_non_hispanic', 'white_hispanic', 'non_white_hispanic'], 'taz_id'))
+# col_list.append(recode(study_area_persons, 'prace', 'num_hh', [0, 1, 2, 3, 4, 5, 6, 200], 
+#                         ['white_non_hispanic', 'black_non_hispanic', 'asian_non_hispanic', 'other_non_hispanic', 'two_or_more_races_non_hispanic', 'white_hispanic', 'non_white_hispanic'], 'taz_id'))
 
 df = pd.concat(col_list, axis = 1)
 df.reset_index(inplace = True)
@@ -185,7 +287,7 @@ df.reset_index(inplace = True)
 df['taz_id'] = df['taz_id'].astype('int64')
 
 # Define household totals from allocation fil
-allocate_df = df[['taz_id', 'hh_taz_weight','pers_taz_weight']]
+allocate_df = df[['taz_id', 'hh_taz_weight', 'pers_taz_weight']].copy()
 allocate_df.rename(columns={'hh_taz_weight' : 'households', 'pers_taz_weight': 'persons'}, inplace = True)
 allocate_df = allocate_df.merge(parcels_gdf.groupby('taz_id')['emptot_p'].sum().reset_index(), how = 'left', on = 'taz_id')
 allocate_df.rename(columns={'emptot_p' : 'employment'}, inplace = True)
