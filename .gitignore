@@ -25,3 +25,6 @@ support_files/
 # Ignore the entire pums_data folder and temp folders
 lu_allocation_inputs/pums_data/
 lu_allocation_inputs/land_use/base/temp_delete_bk/
+
+# Ignore heavy model binary files
+*.h5
